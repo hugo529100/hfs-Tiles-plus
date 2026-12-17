@@ -19,6 +19,7 @@
     const config = readPluginConfig();
 
     const ENABLE_ENHANCED_SORTING = config.enableEnhancedSorting !== false;
+    const ENABLE_SHOOTING_TIME_SORT = ENABLE_ENHANCED_SORTING && config.enableShootingTimeSort !== false;
     const ENABLE_TILE_MODE_MEMORY = config.enableTileModeMemory !== false;
 
     // ==================== Tile size memory ====================
@@ -447,11 +448,38 @@
             min-width: 0;
         }
 
+        /* HFS centers every select; the sort list reads better left-aligned. */
+        #option-sort-by,
+        #option-sort-by option {
+            text-align: left !important;
+            text-align-last: left !important;
+        }
+
 
     `
     document.head.appendChild(style)
 
     const { state, watchState, onEvent, misc, elementToEntry } = HFS
+
+    const SHOOTING_SORT = 'shooting'
+    const SHOOTING_SORT_LABEL = 'Shooting time'
+
+    function installShootingSortOption() {
+        if (!ENABLE_SHOOTING_TIME_SORT) return
+        try {
+            const options = HFS.misc && HFS.misc.SORT_BY_OPTIONS
+            if (Array.isArray(options) && !options.includes(SHOOTING_SORT))
+                options.push(SHOOTING_SORT)
+        } catch (e) {}
+        try {
+            if (typeof HFS.customizeText === 'function')
+                HFS.customizeText({ [SHOOTING_SORT]: SHOOTING_SORT_LABEL })
+        } catch (e) {}
+    }
+    installShootingSortOption()
+    if (!ENABLE_SHOOTING_TIME_SORT && state.sort_by === SHOOTING_SORT) {
+        try { state.sort_by = 'name' } catch (e) {}
+    }
 
     let currentSort = state.sort_by || 'name'
     let queued = false
@@ -459,6 +487,7 @@
     let fileData = null
     let isListMode = false
     let lastMode = null
+    let shotSeriesGroups = new Map()
 
     function setPluginActive(active) {
         document.body.classList.toggle('sort-reason-active', active)
@@ -511,11 +540,265 @@
         refresh(true)
     })
 
-    onEvent('newListEntries', () => {
+    onEvent('newListEntries', params => {
+        const entries = params && params.entries
+        if (Array.isArray(entries)) {
+            // A new list starts with an empty state.list; later chunks extend it.
+            accumulateShotSeries(entries, !state.list || state.list.length === 0)
+        }
         fileData = null
         lastMode = null
         refresh(true)
     })
+
+    function entryShotMs(entry) {
+        if (!entry) return null
+        if (typeof entry.shot === 'number' && isFinite(entry.shot)) return entry.shot
+        const value = entry.m || entry.c || entry.mtime
+        if (!value) return null
+        const ms = value instanceof Date ? value.getTime() : new Date(value).getTime()
+        return isFinite(ms) ? ms : null
+    }
+
+    function isFolderEntry(entry) {
+        return !!(entry && (entry.isFolder || (typeof entry.n === 'string' && entry.n.endsWith('/'))))
+    }
+
+    function isNumericSeriesEntry(entry) {
+        return !!(entry && !isFolderEntry(entry)
+            && entry.shotSeq !== undefined && entry.shotSeq !== null
+            && entry.shotSeqPrefix !== undefined && entry.shotSeqPrefix !== null)
+    }
+
+    function resetShotSeriesGroups() {
+        shotSeriesGroups = new Map()
+    }
+
+    function accumulateShotSeries(entries, reset) {
+        if (reset) resetShotSeriesGroups()
+        if (!Array.isArray(entries)) return
+        for (const entry of entries) {
+            if (!isNumericSeriesEntry(entry)) continue
+            const prefix = String(entry.shotSeqPrefix)
+            const time = entryShotMs(entry)
+            let group = shotSeriesGroups.get(prefix)
+            if (!group) {
+                group = { minShot: null, entries: [] }
+                shotSeriesGroups.set(prefix, group)
+            }
+            group.entries.push(entry)
+            if (time !== null && (group.minShot === null || time < group.minShot)) {
+                group.minShot = time
+                for (const member of group.entries) member.__shotSeriesTime = time
+            } else if (group.minShot !== null) {
+                entry.__shotSeriesTime = group.minShot
+            }
+        }
+    }
+
+    function shotSeriesAnchor(entry) {
+        if (isNumericSeriesEntry(entry)) {
+            const anchor = entry.__shotSeriesTime
+            if (typeof anchor === 'number' && isFinite(anchor)) return anchor
+        }
+        return entryShotMs(entry) ?? 0
+    }
+
+    function compareShotSeq(a, b) {
+        const sa = String(a ?? '').replace(/^0+(?=\d)/, '')
+        const sb = String(b ?? '').replace(/^0+(?=\d)/, '')
+        if (sa.length !== sb.length) return sa.length - sb.length
+        return sa < sb ? -1 : sa > sb ? 1 : 0
+    }
+
+    function compareShotGroupKey(a, b) {
+        const sa = String(a ?? '')
+        const sb = String(b ?? '')
+        if (typeof HFS.textSortCompare === 'function')
+            return HFS.textSortCompare(sa, sb)
+        return sa < sb ? -1 : sa > sb ? 1 : 0
+    }
+
+    function compareShootingEntries(a, b) {
+        if (!a || !b) return 0
+        let result = 0
+        if (state.folders_first) {
+            const af = isFolderEntry(a), bf = isFolderEntry(b)
+            if (af !== bf) result = af ? -1 : 1
+        }
+        if (!result) {
+            const invert = state.invert_order ? -1 : 1
+            const aSeries = isNumericSeriesEntry(a) ? String(a.shotSeqPrefix) : null
+            const bSeries = isNumericSeriesEntry(b) ? String(b.shotSeqPrefix) : null
+            if (aSeries !== null && bSeries === aSeries) {
+                // Within one numbered series, the number is the order.
+                const cmp = compareShotSeq(a.shotSeq, b.shotSeq)
+                if (cmp) result = invert * cmp
+            } else {
+                const ta = shotSeriesAnchor(a)
+                const tb = shotSeriesAnchor(b)
+                if (ta !== tb) result = invert * (ta - tb)
+                else if (aSeries !== null || bSeries !== null) {
+                    // Different numbered series (or a numbered file vs an unnumbered one)
+                    // with the same anchor: keep series blocks deterministic.
+                    const ka = aSeries !== null ? aSeries : (a.name || a.n || '')
+                    const kb = bSeries !== null ? bSeries : (b.name || b.n || '')
+                    const cmp = compareShotGroupKey(ka, kb)
+                    if (cmp) result = invert * cmp
+                }
+            }
+        }
+        return result
+    }
+
+    // ---- Frontend fallback used by older frozen lists and tree nodes ----------------
+    // HFS normally supplies shot/shotSeq from Tiles-plus's backend. Old List-cache
+    // snapshots predate those fields, so derive the same values from the entry itself.
+
+    const captureFullPatterns = [
+        /(\d{4})-(\d{2})-(\d{2})[ T](\d{2})(\d{2})(\d{2})(?:\D|$)/,
+        /(\d{4})[-_](\d{2})[-_](\d{2})[ _T-](\d{2})[-:](\d{2})[-:](\d{2})(?:\D|$)/,
+        /(?:^|\D)(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:\D|$)/,
+    ]
+    const captureDatePatterns = [
+        { re: /(?:^|\D)(\d{4})-(\d{2})-(\d{2})(?:\D|$)/, twoDigitYear: false },
+        { re: /(?:^|\D)(\d{4})(\d{2})(\d{2})(?:\D|$)/, twoDigitYear: false },
+        { re: /[_-](\d{2})(\d{2})(\d{2})(?=$|[_.-])/, twoDigitYear: true },
+    ]
+
+    function makeLocalDateMs(year, month, day, hour = 0, minute = 0, second = 0, millisecond = 0) {
+        year = Number(year); month = Number(month); day = Number(day)
+        hour = Number(hour); minute = Number(minute); second = Number(second); millisecond = Number(millisecond)
+        if (!(year >= 1900 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31
+            && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+            && millisecond >= 0 && millisecond <= 999)) return null
+        const d = new Date(year, month - 1, day, hour, minute, second, millisecond)
+        if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null
+        return d.getTime()
+    }
+
+    function parseFilenameCapture(name) {
+        if (!name) return null
+        const base = String(name).replace(/[\\/]+$/, '')
+        for (const re of captureFullPatterns) {
+            const m = re.exec(base)
+            if (!m) continue
+            const ms = makeLocalDateMs(m[1], m[2], m[3], m[4], m[5], m[6], 0)
+            if (ms !== null) return { ms, hasTime: true }
+        }
+        const epoch = /(?:^|[_-])mmexport(\d{13})(?:\D|$)/i.exec(base)
+        if (epoch) {
+            const ms = Number(epoch[1])
+            if (isFinite(ms) && ms > Date.UTC(2000, 0, 1) && ms < Date.UTC(2100, 0, 1))
+                return { ms, hasTime: true }
+        }
+        for (const p of captureDatePatterns) {
+            const m = p.re.exec(base)
+            if (!m) continue
+            const year = p.twoDigitYear
+                ? (Number(m[1]) >= 70 ? 1900 + Number(m[1]) : 2000 + Number(m[1]))
+                : Number(m[1])
+            const ms = makeLocalDateMs(year, m[2], m[3], 0, 0, 0, 0)
+            if (ms !== null) return { ms, hasTime: false }
+        }
+        return null
+    }
+
+    function parseFilenameSequence(name) {
+        if (!name) return null
+        const base = String(name).replace(/[\\/]+$/, '').replace(/\.[^.]*$/, '')
+        const m = /^(.*?)(\d+)(?:\s*\((\d+)\))?$/.exec(base)
+        if (!m) return null
+        const prefix = m[1] || ''
+        // ".9" in Android's ".9.png" is a file-type marker, not a sequence number.
+        if (prefix.endsWith('.')) return null
+        return { prefix: prefix.toLowerCase(), number: m[2] }
+    }
+
+    function captureFileName(entry) {
+        if (!entry) return ''
+        return String(entry.name || entry.n || entry.raw || '').replace(/[\\/]+$/, '')
+    }
+
+    function sameLocalDay(a, b) {
+        const da = new Date(a), db = new Date(b)
+        return da.getFullYear() === db.getFullYear()
+            && da.getMonth() === db.getMonth()
+            && da.getDate() === db.getDate()
+    }
+
+    function combineNameDateWithEntryTime(dayMs, entry) {
+        const time = entryShotMs(entry)
+        if (time === null || !sameLocalDay(time, dayMs)) return dayMs
+        const day = new Date(dayMs), t = new Date(time)
+        return makeLocalDateMs(day.getFullYear(), day.getMonth() + 1, day.getDate(),
+            t.getHours(), t.getMinutes(), t.getSeconds(), t.getMilliseconds()) ?? dayMs
+    }
+
+    function ensureCaptureFields(entry) {
+        if (!entry) return
+        const name = captureFileName(entry)
+        const parsedNameTime = parseFilenameCapture(name)
+        const hasSeq = entry.shotSeq !== undefined && entry.shotSeq !== null
+            && entry.shotSeqPrefix !== undefined && entry.shotSeqPrefix !== null
+        if (!hasSeq && !parsedNameTime) {
+            const sequence = parseFilenameSequence(name)
+            if (sequence) {
+                entry.shotSeq = sequence.number
+                entry.shotSeqPrefix = sequence.prefix
+            }
+        }
+        if (entry.shot === undefined || entry.shot === null) {
+            let time = parsedNameTime
+                ? (parsedNameTime.hasTime
+                    ? parsedNameTime.ms
+                    : combineNameDateWithEntryTime(parsedNameTime.ms, entry))
+                : null
+            if (time === null) time = entryShotMs(entry)
+            if (time !== null) entry.shot = time
+        }
+    }
+
+    function prepareCaptureEntries(entries) {
+        if (!Array.isArray(entries)) return entries
+        const groups = new Map()
+        for (const entry of entries) {
+            if (!entry) continue
+            ensureCaptureFields(entry)
+            if (!isNumericSeriesEntry(entry)) continue
+            const prefix = String(entry.shotSeqPrefix)
+            let group = groups.get(prefix)
+            if (!group) {
+                group = { minShot: null, entries: [] }
+                groups.set(prefix, group)
+            }
+            group.entries.push(entry)
+            const time = entryShotMs(entry)
+            if (time !== null && (group.minShot === null || time < group.minShot))
+                group.minShot = time
+        }
+        for (const group of groups.values()) {
+            for (const entry of group.entries) {
+                if (group.minShot !== null) entry.__shotSeriesTime = group.minShot
+                else delete entry.__shotSeriesTime
+            }
+        }
+        return entries
+    }
+
+    if (ENABLE_SHOOTING_TIME_SORT) {
+        onEvent('sortCompare', (params, extra) => {
+            if (!params || state.sort_by !== SHOOTING_SORT) return
+            try {
+                const result = compareShootingEntries(params.a, params.b)
+                if (result) {
+                    // Apply after other sortCompare providers (Fixed-folder-order etc.).
+                    if (extra && typeof extra.setOrder === 'function') extra.setOrder(1000)
+                    return result
+                }
+            } catch (e) {}
+        })
+    }
 
     const observer = new MutationObserver(mutations => {
         let needRefresh = false
@@ -772,7 +1055,7 @@
             el.classList.remove('sort-reason-time-value')
         })
 
-        if (isListMode) {
+        if (isListMode && currentSort !== SHOOTING_SORT) {
             setPluginActive(false)
             document.querySelectorAll('.file, .folder').forEach(restoreNative)
             document.querySelectorAll('.entry-ts[style*="display: none"]').forEach(el => {
@@ -894,6 +1177,10 @@
                 timeValue = entry.m || entry.c || null
             } else if (currentSort === 'creation') {
                 timeValue = entry.c || entry.m || null
+            } else if (currentSort === SHOOTING_SORT) {
+                timeValue = entry.shot !== undefined && entry.shot !== null
+                    ? entry.shot
+                    : (entry.m || entry.c || null)
             }
 
             if (timeValue) {
@@ -916,7 +1203,13 @@
                 size.textContent = displayText
             }
             size.style.display = ''
-            size.title = 'Sort by: ' + currentSort
+            size.title = currentSort === SHOOTING_SORT
+                ? 'Sort by: shooting time'
+                    + (entry && entry.shotSource ? ' (' + entry.shotSource + ')' : '')
+                    + (entry && entry.shotSeq !== undefined && entry.shotSeq !== null
+                        ? ' [filename sequence ' + entry.shotSeq + ']'
+                        : '')
+                : 'Sort by: ' + currentSort
             size.classList.add('sort-reason-time-value')
         } else {
             size.textContent = ''
@@ -969,6 +1262,23 @@
         if (typeof HFS !== 'undefined') {
             // 先保留其他外掛（例如 Hotkey）已放在 HFS.short 上的東西，再合併自己的。
             HFS.short = HFS.short || {};
+
+            // Public linkage API for other plugins that have their own sortable list
+            // (List-cache frozen lists, Tree-nav tree nodes). They can call sort(list)
+            // or prepare(list) + compare(a, b). The entries are plain objects with
+            // optional shot/shotSeq fields; missing fields fall back to the filename/mtime.
+            if (ENABLE_SHOOTING_TIME_SORT) {
+                HFS.short.shooting = {
+                    prepare: list => prepareCaptureEntries(list),
+                    compare: (a, b) => compareShootingEntries(a, b),
+                    getTime: entry => entryShotMs(entry),
+                    sort(list) {
+                        if (!Array.isArray(list)) return [];
+                        prepareCaptureEntries(list);
+                        return list.slice().sort(compareShootingEntries);
+                    }
+                };
+            }
 
             HFS.short.reload = function() {
                 fileData = null;
